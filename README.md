@@ -61,3 +61,40 @@ STEP4. 途中でやめるときは「今日はここで終了する」を押し�
 - **記録**：日付ごとの実績を見て、回数の入力・修正や、間違えた記録の削除ができます。
 - **設定**：トレーニングする曜日、週間目標、リマインド通知、合図（効果音・振動・音声）、バックアップの書き出し・取り込みを設定します。
 - **自由タイマー**：ホームの「インターバルを設定」から、運動・休憩・ラウンド数を決めて自動で進めます（初期値は20秒＋10秒×8回）。
+
+---
+
+## アーキテクチャ・技術的な設計ポイント
+
+Android 実機での信頼性（タイマーのズレ防止・バックグラウンド動作・データ整合性）と、テストのしやすさを重視して `domain` / `data` / `platform` / `ui` の4層に責務を分離しています。
+
+```text
+app/src/main/java/jp/tsuzutore/app/
+├── domain/     # 純粋Kotlinのドメインロジック（TimerEngine, Models, Schedule, WorkoutRules）
+├── data/       # 永続化・バックアップ（AppDatabase/Room, AppRepository, BackupCodec, StorageCodec）
+├── platform/   # Android固有の実行基盤（WorkoutService, WorkoutController, CueCoordinator, ReminderScheduler）
+└── ui/         # Jetpack Compose UI（HomeAndMenus, WorkoutScreen, CalendarScreen, HistorySettings, Theme）
+
+pc-debug/       # Compose Multiplatform によるPCデバッグ実行・412×892dp画面描画テスト環境
+```
+
+### 主な設計の工夫
+
+1. **単調増加クロック（`MonotonicClock`）＋リビジョン管理によるズレないタイマー（`TimerEngine`）**
+   - 1秒ごとの加算ではなく、単調増加クロックと目標時刻（`deadlineMs`）の差分から残り時間をサンプリングする設計にし、スリープや端末時刻変更・ティック遅延による時間ズレを防止しています。
+   - 状態遷移ごとに `revision` をインクリメントすることで、通知ボタンの連打や古いイベントの二重配送による「次セットの誤完了」を防いでいます。
+2. **Room と Preferences DataStore の責務分離と整合性保証（`AppRepository`）**
+   - 構造化データ（メニューテンプレート・トレーニング履歴・メタデータ）は **Room**、アプリ設定（曜日・合図・通知設定等）は **DataStore** に分離して保存しています。
+   - バックアップ復元時に Room と DataStore の更新途中でプロセスが終了しても不整合が起きないよう、`ImportSettingsJournal` を使ったジャーナル方式と `Mutex` による書き込み直列化で起動時に整合状態を復旧します。
+3. **Foreground Service と WakeLock によるバックグラウンド継続（`WorkoutService`）**
+   - Android 14+ の `FOREGROUND_SERVICE_TYPE_SPECIAL_USE` に対応した Foreground Service と `WakeLock` で画面オフ中もカウントダウンと通知操作（一時停止・再開）を継続します。
+   - ワークアウト終了時は最後の音声／効果音キュー（`CueCoordinator`）の再生完了を待ってから安全にサービスを停止します。
+4. **Compose Multiplatform（`pc-debug`）による高速UI検証と自動テスト**
+   - Android エミュレータを起動せずに PC 上で UI 確認・412×892dp 描画テストを行える `pc-debug` モジュールを用意しています。
+   - `app/src/test` に **113件のユニットテスト**（タイマー遷移・スケジュール・バックアップ/ストレージ変換・UIロジック等）、`app/src/androidTest` に **16件の計装テスト**（Room/DataStore 永続化・UI操作）を実装しています。
+
+```powershell
+# ユニットテストの実行
+.\gradlew.bat testDebugUnitTest
+```
+
